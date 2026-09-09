@@ -1,0 +1,229 @@
+import { getEffectiveAttributes } from "../authz";
+import { logger } from "../logger";
+import { checkAuthorized } from "./authorization";
+import { cascadeDelete } from "./cascade";
+import { REGISTRY, type ActorContext } from "./registry";
+import { recordAction } from "./recordAction";
+import { runTransactionSafely, TransactionRejected } from "./transactionRejection";
+import { formatZodError } from "./validation";
+import {
+  MODEL_NAMES,
+  type ModelName,
+  type MutationResponse,
+  type SyncActionType,
+  type TransactionData,
+  type TransactionKind,
+} from "./wireTypes";
+
+const VALID_KINDS: TransactionKind[] = ["create", "update", "delete", "archive", "unarchive"];
+
+/**
+ * The one function every write path calls (docs/IMPLEMENTATION_PLAN.md Phase 6, task 3) — the
+ * generic mutation route today; Phase 12's webhook and Phase 13's MCP tools reuse this directly
+ * with a synthetic bot actor, so issue numbering, sort order, default state, and activity rows
+ * (once those hooks exist) are one implementation, not three.
+ */
+export async function applyTransactionBatch(
+  actor: ActorContext,
+  transactions: TransactionData[],
+): Promise<MutationResponse> {
+  const effectiveAttributes = await getEffectiveAttributes(actor.userId, actor.workspaceId);
+  const ordered = [...transactions].sort((a, b) => a.batchIndex - b.batchIndex);
+
+  const rejected: Record<string, string> = {};
+  let lastSyncId = 0;
+
+  for (const tx of ordered) {
+    const outcome = await runTransactionSafely(
+      () => applyOneTransaction(actor, effectiveAttributes, tx),
+      (err) => logger.error({ err, transactionId: tx.id, modelName: tx.modelName }, "Unexpected error applying transaction"),
+    );
+
+    if (outcome.ok) {
+      lastSyncId = outcome.value;
+    } else {
+      rejected[tx.id] = outcome.message;
+    }
+  }
+
+  const hasRejections = Object.keys(rejected).length > 0;
+  return { ok: !hasRejections, lastSyncId, ...(hasRejections ? { rejected } : {}) };
+}
+
+/**
+ * Exported for Phase 11's invite-acceptance flow (modules/invites/service.ts): that flow writes
+ * its User/WorkspaceMembership rows directly via their Models rather than through
+ * `applyTransactionBatch` — same reason `emailPasswordAuth.signup()` and
+ * `workspaces/service.ts:createWorkspace` already do this (the actor doesn't exist/isn't
+ * authorized yet, so there's nothing for `checkAuthorized` to check). The Invite row it deletes
+ * IS a normal wire model though, and already-connected clients only learn about a delete via a
+ * real `SyncAction` — this is that same recording, reused instead of duplicated.
+ */
+/**
+ * Some models have a real uniqueness constraint beyond `{workspaceId, id}` — Team.key
+ * (case-insensitive, Phase 1), Project.slug, Initiative.slug. A collision throws Mongo's
+ * duplicate-key error (code 11000); without this, that error would fall through
+ * `runTransactionSafely`'s generic catch as an opaque "Internal error processing transaction"
+ * (Phase 7, task 4 — the concrete case that surfaced this: two teams with the same key).
+ */
+function isDuplicateKeyError(err: unknown): err is { code: number; keyPattern?: Record<string, unknown> } {
+  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === 11000;
+}
+
+async function runUniqueWrite<T>(modelName: ModelName, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      const field =
+        Object.keys(err.keyPattern ?? {})
+          .filter((key) => key !== "workspaceId" && key !== "id")
+          .join(", ") || "a unique field";
+      throw new TransactionRejected(`${modelName} ${field} is already in use in this workspace`);
+    }
+    throw err;
+  }
+}
+
+/** Splits `{k: v, ...}` into a Mongo `$set`/`$unset` pair — wire `null` means "clear this field" (§4.0). */
+function toMongoUpdateOp(changes: Record<string, unknown>): Record<string, unknown> {
+  const set: Record<string, unknown> = {};
+  const unset: Record<string, ""> = {};
+  for (const [key, value] of Object.entries(changes)) {
+    if (value === null) unset[key] = "";
+    else set[key] = value;
+  }
+  const op: Record<string, unknown> = {};
+  if (Object.keys(set).length > 0) op.$set = set;
+  if (Object.keys(unset).length > 0) op.$unset = unset;
+  return op;
+}
+
+async function applyOneTransaction(
+  actor: ActorContext,
+  effectiveAttributes: Awaited<ReturnType<typeof getEffectiveAttributes>>,
+  tx: TransactionData,
+): Promise<number> {
+  if (!MODEL_NAMES.includes(tx.modelName as ModelName)) {
+    throw new TransactionRejected(`Unknown model "${tx.modelName}"`);
+  }
+  if (!VALID_KINDS.includes(tx.kind as TransactionKind)) {
+    throw new TransactionRejected(`Unknown transaction kind "${tx.kind}"`);
+  }
+  const modelName = tx.modelName as ModelName;
+  const kind = tx.kind as TransactionKind;
+  const entry = REGISTRY[modelName];
+
+  if (kind === "create") {
+    const parsed = entry.createSchema.safeParse(tx.payload);
+    if (!parsed.success) {
+      throw new TransactionRejected(`Invalid payload for ${modelName} create: ${formatZodError(parsed.error)}`);
+    }
+    const data: Record<string, unknown> = { ...(parsed.data as Record<string, unknown>) };
+    for (const field of entry.identityFields) data[field] = actor.userId;
+
+    const authorized = checkAuthorized({
+      requirement: entry.authorizationFor("create"),
+      kind: "create",
+      actorUserId: actor.userId,
+      modelId: tx.modelId,
+      resource: data,
+      effectiveAttributes,
+    });
+    if (!authorized) throw new TransactionRejected(`Not authorized to create ${modelName}`);
+
+    await entry.hooks?.beforeApply?.({ actor, kind: "create", modelId: tx.modelId, data, existing: null });
+
+    // Idempotent upsert by the {workspaceId, id} compound key (§1) — re-creating an id replaces
+    // it, matching the contract's "create is never rejected" rule.
+    await runUniqueWrite(modelName, () =>
+      entry.model.updateOne(
+        { workspaceId: actor.workspaceId, id: tx.modelId },
+        { $set: { ...data, workspaceId: actor.workspaceId } },
+        { upsert: true },
+      ),
+    );
+
+    await entry.hooks?.afterApply?.({ actor, kind: "create", modelId: tx.modelId, data, existing: null });
+    return recordAction(actor.workspaceId, modelName, tx.modelId, "I", { ...data, id: tx.modelId } as Record<string, unknown> & { id: string });
+  }
+
+  if (kind === "delete") {
+    const existing = await entry.model
+      .findOne({ workspaceId: actor.workspaceId, id: tx.modelId })
+      .lean<Record<string, unknown> | null>();
+    if (!existing) throw new TransactionRejected(`Unknown ${modelName} id "${tx.modelId}" for delete`);
+
+    const authorized = checkAuthorized({
+      requirement: entry.authorizationFor("delete"),
+      kind: "delete",
+      actorUserId: actor.userId,
+      modelId: tx.modelId,
+      resource: existing,
+      effectiveAttributes,
+    });
+    if (!authorized) throw new TransactionRejected(`Not authorized to delete ${modelName}`);
+
+    await entry.hooks?.beforeApply?.({ actor, kind: "delete", modelId: tx.modelId, data: {}, existing });
+    await entry.model.deleteOne({ workspaceId: actor.workspaceId, id: tx.modelId });
+    // §4.0's own delete example ("if you delete a Project, emit the Issue updates that clear
+    // projectId yourself") plus §10 items 34/35 — the server, not the caller, keeps dependents
+    // consistent. See cascade.ts for the relations this actually covers.
+    await cascadeDelete(modelName, tx.modelId, actor.workspaceId);
+    await entry.hooks?.afterApply?.({ actor, kind: "delete", modelId: tx.modelId, data: {}, existing });
+
+    return recordAction(actor.workspaceId, modelName, tx.modelId, "D", undefined);
+  }
+
+  // update / archive / unarchive
+  const existing = await entry.model
+    .findOne({ workspaceId: actor.workspaceId, id: tx.modelId })
+    .lean<Record<string, unknown> | null>();
+  if (!existing) {
+    throw new TransactionRejected(`Unknown ${modelName} id "${tx.modelId}" for ${kind}`);
+  }
+
+  const authorized = checkAuthorized({
+    requirement: entry.authorizationFor(kind),
+    kind,
+    actorUserId: actor.userId,
+    modelId: tx.modelId,
+    resource: existing,
+    effectiveAttributes,
+  });
+  if (!authorized) throw new TransactionRejected(`Not authorized to ${kind} ${modelName}`);
+
+  let changes: Record<string, unknown>;
+  let actionType: SyncActionType;
+  if (kind === "archive") {
+    changes = { archivedAt: new Date().toISOString() };
+    actionType = "A";
+  } else if (kind === "unarchive") {
+    changes = { archivedAt: null };
+    actionType = "V";
+  } else {
+    const parsed = entry.updateSchema.safeParse(tx.payload ?? {});
+    if (!parsed.success) {
+      throw new TransactionRejected(`Invalid payload for ${modelName} update: ${formatZodError(parsed.error)}`);
+    }
+    changes = { ...(parsed.data as Record<string, unknown>) };
+    for (const field of entry.identityFields) delete changes[field]; // immutable post-creation
+    actionType = "U";
+  }
+
+  await entry.hooks?.beforeApply?.({ actor, kind, modelId: tx.modelId, data: changes, existing });
+
+  const updateOp = toMongoUpdateOp(changes);
+  if (Object.keys(updateOp).length > 0) {
+    await runUniqueWrite(modelName, () =>
+      entry.model.updateOne({ workspaceId: actor.workspaceId, id: tx.modelId }, updateOp),
+    );
+  }
+
+  await entry.hooks?.afterApply?.({ actor, kind, modelId: tx.modelId, data: changes, existing });
+
+  return recordAction(actor.workspaceId, modelName, tx.modelId, actionType, {
+    ...changes,
+    id: tx.modelId,
+  } as Record<string, unknown> & { id: string });
+}

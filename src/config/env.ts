@@ -1,0 +1,58 @@
+import "dotenv/config";
+import { z } from "zod";
+
+/**
+ * Single validated source of truth for every environment variable this backend reads.
+ * Every other module imports `env` from here — never `process.env` directly — so a
+ * missing/malformed var fails fast at boot instead of surfacing as a confusing runtime bug.
+ */
+const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().positive().default(4000),
+
+  MONGODB_URI: z.string().min(1, "MONGODB_URI is required"),
+  // Phase 14, task 4. Mongoose's own default (100) is sized for a single instance talking to a
+  // generously-provisioned cluster; this deployment has repeatedly hit a much lower real ceiling
+  // on a free-tier Atlas cluster this session (see the connection-exhaustion incidents recorded in
+  // docs/IMPLEMENTATION_PLAN.md's Phase 12/13 notes). A real deployment runs 2+ instances (Phase
+  // 14's own load test) — each with its own pool — so the PER-INSTANCE default here is
+  // deliberately conservative; raise it via this var once the target cluster's actual connection
+  // ceiling and instance count are known.
+  MONGO_MAX_POOL_SIZE: z.coerce.number().int().positive().default(20),
+
+  APP_ORIGIN: z.string().min(1, "APP_ORIGIN is required"),
+  COOKIE_DOMAIN: z.string().min(1, "COOKIE_DOMAIN is required"),
+
+  // Auth (Phase 3+). Access tokens are signed with this — 32+ chars so it's not brute-forceable.
+  JWT_ACCESS_SECRET: z.string().min(32, "JWT_ACCESS_SECRET must be at least 32 characters"),
+  SESSION_TTL_DAYS: z.coerce.number().int().positive().default(30),
+
+  // MCP server (Phase 13)
+  MCP_TOKEN: z.string().optional(),
+  MCP_ACTOR: z.string().optional(),
+
+  // Integrations webhook (Phase 12). Routing rules/connections live in Mongo now (task 3),
+  // not an env var — INTEGRATIONS_RULES from earlier phases' planning is retired.
+  INTEGRATIONS_SIGNING_SECRET: z.string().optional(),
+  INTEGRATIONS_ACTOR: z.string().optional(),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+function loadEnv(): Env {
+  const parsed = envSchema.safeParse(process.env);
+  if (!parsed.success) {
+    // eslint-disable-next-line no-console
+    console.error("[env] Invalid environment configuration:");
+    for (const issue of parsed.error.issues) {
+      // eslint-disable-next-line no-console
+      console.error(`  - ${issue.path.join(".")}: ${issue.message}`);
+    }
+    process.exit(1);
+  }
+  return parsed.data;
+}
+
+export const env = loadEnv();
+export const isProduction = env.NODE_ENV === "production";
+export const isTest = env.NODE_ENV === "test";
