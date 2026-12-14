@@ -100,7 +100,7 @@ A fresh database has no workspace, and `POST /auth/signup` returns 500 ("Expecte
 ```bash
 # on the server, as root; creds are passed at run time and never committed
 cd /opt/near-linear/backend/current
-sudo -u nearlinear env $(grep -v '^#' ../shared/.env | xargs) \
+sudo -u nearlinear env $(grep -v '^#' /opt/near-linear/backend/shared/.env | xargs) \
   BOOTSTRAP_WORKSPACE_NAME='NineHawk' \
   BOOTSTRAP_TEAM_NAME='Dev Team' \
   BOOTSTRAP_USERS='[{"email":"admin@example.com","password":"<pw>","role":"admin"},{"email":"dev@example.com","password":"<pw>","role":"member"}]' \
