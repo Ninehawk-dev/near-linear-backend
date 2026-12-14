@@ -93,6 +93,24 @@ Either path ends the same way: the app is served over https on one hostname, the
 
 ---
 
+## First-time data: bootstrap an empty workspace
+
+A fresh database has no workspace, and `POST /auth/signup` returns 500 ("Expected at least one workspace to exist") until one does. Either `npm run seed` (80-row demo dataset) or the no-demo-data script below fixes that. It is idempotent: existing slug/email/team are reused or skipped, and an existing user's password is never reset.
+
+```bash
+# on the server, as root; creds are passed at run time and never committed
+cd /opt/near-linear/backend/current
+sudo -u nearlinear env $(grep -v '^#' ../shared/.env | xargs) \
+  BOOTSTRAP_WORKSPACE_NAME='NineHawk' \
+  BOOTSTRAP_TEAM_NAME='Dev Team' \
+  BOOTSTRAP_USERS='[{"email":"admin@example.com","password":"<pw>","role":"admin"},{"email":"dev@example.com","password":"<pw>","role":"member"}]' \
+  node dist/seed/bootstrapWorkspace.js
+```
+
+Roles are `admin`, `member` (create/update issues, comment), `guest` (comment only). After bootstrap, anyone who signs up joins this workspace as `member`. Passwords set this way skip the 8-character check that signup enforces, so use real ones for anything beyond testing.
+
+---
+
 ## Operations cheat sheet
 
 | Task | How |
