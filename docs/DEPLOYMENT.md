@@ -15,20 +15,23 @@ One EC2 instance runs both apps. GitHub Actions on the **Ninehawk-dev** forks bu
 YatharthKaushal/<repo> (main)
         │  git pull (manual, into the Ninehawk clone)
         ▼
-Ninehawk-dev/<repo>  main ──── PR ────►  deployment
+Ninehawk-dev/<repo>  main ──── PR ────►  deployment ──► AWS
+   (mirror, never deploys)               (the ONLY deploying branch)
 ```
+
+Everything reaches the server through `deployment` - there is no other path, so what is live is always exactly what is on `deployment`. A direct commit to `main` deploys nothing (it just makes `main` ahead of `deployment` until the next PR). Commits made directly on `deployment` are fine too and deploy immediately.
 
 Workflow `.github/workflows/deploy.yml` in each repo:
 
 | Event | What happens |
 |---|---|
-| push (direct commit or merged PR) to `main` **or** `deployment` | install → typecheck → build → package → upload to S3 → deploy on EC2 via SSM → health check (auto rollback on failure) |
-| pull request targeting `main` or `deployment` | install → typecheck → build only. **Never deploys**, no AWS access |
-| manual (`Run workflow`) | same as a push, on the branch you pick (only `main`/`deployment` can assume the AWS role) |
+| push (direct commit or merged PR) to `deployment` **only** | install → typecheck → build → package → upload to S3 → deploy on EC2 via SSM → health check (auto rollback on failure) |
+| pull request targeting `deployment` | install → typecheck → build only. **Never deploys**, no AWS access |
+| manual (`Run workflow`) | same as a push, on the branch you pick. Only `deployment` can assume the AWS role, so run it there |
 
-Both branches deploy to the **same single instance**. Whichever push ran last is live. Deploys of one app are serialized, so back-to-back pushes queue rather than collide. Merging `main` into `deployment` therefore redeploys the same code a second time. That is harmless.
+Deploys of one app are serialized, so back-to-back pushes to `deployment` queue rather than collide.
 
-There are no GitHub secrets. Actions authenticates to AWS with OIDC (role `nl-github-deploy`), which is only trusted for the `main` and `deployment` branches of these two repos. The role ARN and bucket name in the workflow are not secrets.
+There are no GitHub secrets. Actions authenticates to AWS with OIDC (role `nl-github-deploy`), which is only trusted for the `deployment` branch of these two repos. The role ARN and bucket name in the workflow are not secrets.
 
 ### Server layout
 
@@ -93,11 +96,29 @@ Either path ends the same way: the app is served over https on one hostname, the
 
 ---
 
+## First-time data: bootstrap an empty workspace
+
+A fresh database has no workspace, and `POST /auth/signup` returns 500 ("Expected at least one workspace to exist") until one does. Either `npm run seed` (80-row demo dataset) or the no-demo-data script below fixes that. It is idempotent: existing slug/email/team are reused or skipped, and an existing user's password is never reset.
+
+```bash
+# on the server, as root; creds are passed at run time and never committed
+cd /opt/near-linear/backend/current
+sudo -u nearlinear env $(grep -v '^#' /opt/near-linear/backend/shared/.env | xargs) \
+  BOOTSTRAP_WORKSPACE_NAME='NineHawk' \
+  BOOTSTRAP_TEAM_NAME='Dev Team' \
+  BOOTSTRAP_USERS='[{"email":"admin@example.com","password":"<pw>","role":"admin"},{"email":"dev@example.com","password":"<pw>","role":"member"}]' \
+  node dist/seed/bootstrapWorkspace.js
+```
+
+Roles are `admin`, `member` (create/update issues, comment), `guest` (comment only). After bootstrap, anyone who signs up joins this workspace as `member`. Passwords set this way skip the 8-character check that signup enforces, so use real ones for anything beyond testing.
+
+---
+
 ## Operations cheat sheet
 
 | Task | How |
 |---|---|
-| Deploy | push/merge to `main` or `deployment` on Ninehawk-dev |
+| Deploy | push/merge to `deployment` on Ninehawk-dev |
 | Re-run a deploy | Actions tab → the run → *Re-run*, or `gh workflow run deploy.yml -R Ninehawk-dev/<repo> --ref deployment` |
 | Roll back | `sudo ln -sfn /opt/near-linear/<app>/releases/<older-sha> /opt/near-linear/<app>/current && sudo systemctl restart near-linear-<app>` |
 | Change runtime config/secrets | edit `/opt/near-linear/backend/shared/.env`, restart the backend. CI never touches it |
