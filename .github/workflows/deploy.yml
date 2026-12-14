@@ -2,10 +2,10 @@ name: Build and deploy (backend)
 
 on:
   push:
-    branches: [main, deployment]   # build + deploy
+    branches: [deployment]   # build + deploy. ONLY this branch ever deploys; main is a mirror
   pull_request:
-    branches: [main, deployment]   # build/typecheck only - never deploys
-  workflow_dispatch:
+    branches: [deployment]   # build/typecheck only - never deploys
+  workflow_dispatch:       # deploys the branch you run it on, so run it on `deployment`
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('ci-{0}', github.ref) || 'deploy-backend' }}
