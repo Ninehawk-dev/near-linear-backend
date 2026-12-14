@@ -1,0 +1,105 @@
+# Deployment (Ninehawk AWS)
+
+One EC2 instance runs both apps. GitHub Actions on the **Ninehawk-dev** forks builds and deploys.
+
+| | |
+|---|---|
+| Repos | `Ninehawk-dev/near-linear-backend`, `Ninehawk-dev/near-linear-frontend` |
+| AWS | Ninehawk account, region `ap-south-1`, instance `near-linear` (t3.micro, Ubuntu 24.04) |
+| Public address | Elastic IP `13.235.230.6` |
+| Database | MongoDB Atlas, cluster `cluster0.vydrie0`, db `near_linear` (EIP must be in Atlas Network Access) |
+
+## Branch flow and CI/CD
+
+```
+YatharthKaushal/<repo> (main)
+        │  git pull (manual, into the Ninehawk clone)
+        ▼
+Ninehawk-dev/<repo>  main ──── PR ────►  deployment
+```
+
+Workflow `.github/workflows/deploy.yml` in each repo:
+
+| Event | What happens |
+|---|---|
+| push (direct commit or merged PR) to `main` **or** `deployment` | install → typecheck → build → package → upload to S3 → deploy on EC2 via SSM → health check (auto rollback on failure) |
+| pull request targeting `main` or `deployment` | install → typecheck → build only. **Never deploys**, no AWS access |
+| manual (`Run workflow`) | same as a push, on the branch you pick (only `main`/`deployment` can assume the AWS role) |
+
+Both branches deploy to the **same single instance**. Whichever push ran last is live. Deploys of one app are serialized, so back-to-back pushes queue rather than collide. Merging `main` into `deployment` therefore redeploys the same code a second time. That is harmless.
+
+There are no GitHub secrets. Actions authenticates to AWS with OIDC (role `nl-github-deploy`), which is only trusted for the `main` and `deployment` branches of these two repos. The role ARN and bucket name in the workflow are not secrets.
+
+### Server layout
+
+```
+/opt/near-linear/bin/deploy.sh                 # run by SSM: fetch from S3, switch symlink, restart, health check, roll back
+/opt/near-linear/backend/{releases,shared,current}   # shared/.env = runtime config + secrets (server only)
+/opt/near-linear/frontend/{releases,current}
+systemd: near-linear-backend (:4000), near-linear-frontend (:3000, Next standalone)
+nginx :80   → /auth /admin /api/sync /api/invites → backend, everything else → frontend
+nginx :8080 → backend only (direct API clients: /api/mcp, /api/integrations, /health)
+```
+
+Admin: `ssh -i ~/.ssh/near-linear-admin.pem ubuntu@13.235.230.6` (only from the IP in security group `nl-admin`).
+Logs: `sudo journalctl -u near-linear-backend -f` (or `-frontend`). The last 3 releases are kept for manual rollback.
+
+---
+
+## TEMPORARY: plain HTTP on the bare Elastic IP (current mode)
+
+**Why:** CloudFront needs account verification from AWS Support, and a real domain and certificate are waiting on the client. This mode lets the app be used and tested now at `http://13.235.230.6`.
+
+**It is not for real users or real data.** Everything, including passwords and session cookies, crosses the network unencrypted. Use it for functional testing with throwaway accounts only.
+
+### What is configured for it
+
+| Where | Setting | Why |
+|---|---|---|
+| Server `backend/shared/.env` | `APP_ORIGIN=http://13.235.230.6`, `COOKIE_DOMAIN=13.235.230.6` | CORS origin and invite links |
+| Server `.env` | `COOKIE_SECURE=false` | Browsers refuse to store a `Secure` cookie received over http, so login would silently fail. Unset, the flag is on in production (`src/config/env.ts`, `src/modules/auth/cookies.ts`) |
+| Server `.env` | `TRUST_PROXY=1` | One proxy hop (nginx). Use `2` when CloudFront is in front again, otherwise `X-Forwarded-For` can be spoofed |
+| Frontend `src/lib/polyfills.ts` | `crypto.randomUUID` fallback | The browser only provides it on https/localhost. Create issue, comments and project updates call it directly. It is a no-op on https, so it stays permanently |
+| AWS security group `nl-http-temp` | TCP 80 and 8080 from **one IP only** (the tester's `/32`) | Plain HTTP must not be open to the world. Ports 80/8080 were otherwise reachable only from CloudFront |
+
+### Known limits
+
+- No encryption, no HSTS. Anyone on the path can read traffic.
+- Only IPs listed in `nl-http-temp` can reach the site. To let someone else in:
+  ```bash
+  aws ec2 authorize-security-group-ingress --region ap-south-1 --group-id <nl-http-temp id> \
+    --ip-permissions 'IpProtocol=tcp,FromPort=80,ToPort=80,IpRanges=[{CidrIp=<their-ip>/32,Description=who}]'
+  ```
+  (repeat for port 8080 if they need the direct API). Dynamic home IPs change, so expect to re-add.
+- MCP/webhook integrations that require HTTPS callbacks will not work in this mode.
+- Browser features limited to secure contexts (clipboard API, service workers, etc.) are unavailable. None are used today.
+
+### Switching to HTTPS (when CloudFront or a domain is ready)
+
+Either path ends the same way: the app is served over https on one hostname, then:
+
+1. **CloudFront (no domain):** create two distributions whose origin is the instance's public DNS. The frontend one uses port 80 and caches `/_next/static/*`. The backend one uses port 8080. Both use `CachingDisabled` + `AllViewerExceptHostHeader` and a 60 s origin read timeout (SSE heartbeat is 25 s). The https URL is `https://<id>.cloudfront.net`.
+   **Domain:** put the domain (or CloudFront with an alias + ACM cert in `us-east-1`) in front the same way.
+2. Edit the server `.env` (`sudo nano /opt/near-linear/backend/shared/.env`):
+   ```
+   APP_ORIGIN=https://<frontend hostname>
+   COOKIE_DOMAIN=<frontend hostname>
+   TRUST_PROXY=2          # CloudFront + nginx
+   # delete the COOKIE_SECURE line (defaults to on in production)
+   ```
+   then `sudo systemctl restart near-linear-backend`.
+3. Delete the temporary exposure: remove `nl-http-temp` from the instance, then delete the group. The instance should again be reachable on 80/8080 only through CloudFront's prefix list (`nl-cf-80`, `nl-cf-8080`).
+4. Clear cookies in your browser (the old http session cookie does not apply to the new origin).
+
+---
+
+## Operations cheat sheet
+
+| Task | How |
+|---|---|
+| Deploy | push/merge to `main` or `deployment` on Ninehawk-dev |
+| Re-run a deploy | Actions tab → the run → *Re-run*, or `gh workflow run deploy.yml -R Ninehawk-dev/<repo> --ref deployment` |
+| Roll back | `sudo ln -sfn /opt/near-linear/<app>/releases/<older-sha> /opt/near-linear/<app>/current && sudo systemctl restart near-linear-<app>` |
+| Change runtime config/secrets | edit `/opt/near-linear/backend/shared/.env`, restart the backend. CI never touches it |
+| Rotate Atlas password | update `MONGODB_URI` in that `.env`, restart the backend |
+| Cost | about $14/mo: t3.micro, public IPv4, 20 GB gp3. CloudFront/S3/SSM are about $0 at this scale |
