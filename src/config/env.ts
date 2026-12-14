@@ -30,7 +30,7 @@ const envSchema = z.object({
   // Force the auth cookies' `Secure` flag on/off. Unset = on in production, off otherwise. Set to
   // "false" ONLY for a temporary plain-http deployment (e.g. bare Elastic IP before a domain/TLS
   // exists) - browsers refuse to store a Secure cookie received over http, so login would silently
-  // fail. See docs/DEPLOYMENT.md.
+  // fail.
   COOKIE_SECURE: z.enum(["true", "false"]).optional(),
 
   // Auth (Phase 3+). Access tokens are signed with this — 32+ chars so it's not brute-forceable.
