@@ -2,12 +2,14 @@ name: Build and deploy (backend)
 
 on:
   push:
-    branches: [main]
+    branches: [main, deployment]   # build + deploy
+  pull_request:
+    branches: [main, deployment]   # build/typecheck only - never deploys
   workflow_dispatch:
 
 concurrency:
-  group: deploy-backend
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('ci-{0}', github.ref) || 'deploy-backend' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   id-token: write
@@ -45,17 +47,20 @@ jobs:
           tar -czf "$RUNNER_TEMP/backend.tgz" dist node_modules package.json package-lock.json
 
       - uses: aws-actions/configure-aws-credentials@v4
+        if: github.event_name != 'pull_request'
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         run: |
           KEY="backend/${GITHUB_SHA}.tgz"
           aws s3 cp "$RUNNER_TEMP/backend.tgz" "s3://${ARTIFACT_BUCKET}/${KEY}" --only-show-errors
           echo "KEY=${KEY}" >> "$GITHUB_ENV"
 
       - name: Deploy on EC2 (SSM)
+        if: github.event_name != 'pull_request'
         run: |
           CMD_ID=$(aws ssm send-command \
             --document-name AWS-RunShellScript \
