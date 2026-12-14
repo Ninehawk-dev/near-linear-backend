@@ -23,6 +23,10 @@ const envSchema = z.object({
   APP_ORIGIN: z.string().min(1, "APP_ORIGIN is required"),
   COOKIE_DOMAIN: z.string().min(1, "COOKIE_DOMAIN is required"),
 
+  // Number of reverse-proxy hops in front of this process (Express `trust proxy`). 0 = none (local
+  // dev). Behind CloudFront + nginx use 2 so `req.ip` is the real client address.
+  TRUST_PROXY: z.coerce.number().int().min(0).default(0),
+
   // Auth (Phase 3+). Access tokens are signed with this — 32+ chars so it's not brute-forceable.
   JWT_ACCESS_SECRET: z.string().min(32, "JWT_ACCESS_SECRET must be at least 32 characters"),
   SESSION_TTL_DAYS: z.coerce.number().int().positive().default(30),
