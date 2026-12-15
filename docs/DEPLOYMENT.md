@@ -124,3 +124,9 @@ Roles are `admin`, `member` (create/update issues, comment), `guest` (comment on
 | Change runtime config/secrets | edit `/opt/near-linear/backend/shared/.env`, restart the backend. CI never touches it |
 | Rotate Atlas password | update `MONGODB_URI` in that `.env`, restart the backend |
 | Cost | about $14/mo: t3.micro, public IPv4, 20 GB gp3. CloudFront/S3/SSM are about $0 at this scale |
+
+## MCP service credential
+
+On the single EC2 deployment, the backend workflow runs `scripts/provision-mcp.py` as root over SSM. It creates a random global credential once in `/root/.ninehawk/mcp-service` (0600), stores only its SHA-256 verifier in the shared backend environment and removes the legacy MCP variables. Redeployments reuse the same credential. Keep the file private. Never print it in Actions, SSM logs, agent prompts or browser settings.
+
+To rotate, move the private file to a root-only backup on the host and redeploy the backend. After verifying the new credential privately, retire the backup. To disable global access remove the verifier, restart the backend and disable the provisioning step before the next deployment. The dedicated service identity is `ninehawk:mcp-service`. It can use every MCP action across workspaces and must select a workspace if multiple exist. Personal keys always use their owner's live permissions.
