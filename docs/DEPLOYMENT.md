@@ -127,6 +127,8 @@ Roles are `admin`, `member` (create/update issues, comment), `guest` (comment on
 
 ## MCP service credential
 
+For legacy clients the optional Ninehawk backend Actions secret `MCP_LEGACY_SERVICE_SHA256` holds the lowercase SHA-256 hex digest of the original 48-character alphanumeric key. Either service credential grants all MCP permissions across every workspace. Delete that secret and redeploy to disable legacy access independently. Never assign this setting to a user key.
+
 On the single EC2 deployment, the backend workflow runs `scripts/provision-mcp.py` as root over SSM. It creates a random global credential once in `/root/.ninehawk/mcp-service` (0600), stores only its SHA-256 verifier in the shared backend environment and removes the legacy MCP variables. Redeployments reuse the same credential. Keep the file private. Never print it in Actions, SSM logs, agent prompts or browser settings.
 
 To rotate, move the private file to a root-only backup on the host and redeploy the backend. After verifying the new credential privately, retire the backup. To disable global access remove the verifier, restart the backend and disable the provisioning step before the next deployment. The dedicated service identity is `ninehawk:mcp-service`. It can use every MCP action across workspaces and must select a workspace if multiple exist. Personal keys always use their owner's live permissions.

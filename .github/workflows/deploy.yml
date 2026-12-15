@@ -61,12 +61,18 @@ jobs:
 
       - name: Deploy on EC2 (SSM)
         if: github.event_name != 'pull_request'
+        env:
+          LEGACY_VERIFIER: ${{ secrets.MCP_LEGACY_SERVICE_SHA256 }}
         run: |
+          if [[ -n "$LEGACY_VERIFIER" && ! "$LEGACY_VERIFIER" =~ ^[a-f0-9]{64}$ ]]; then
+            echo 'Invalid MCP service verifier' >&2
+            exit 1
+          fi
           # Generate the service secret on EC2. Never transfer it to Actions or SSM stdout.
           jq -n --rawfile script scripts/provision-mcp.py \
             --arg deploy "/opt/near-linear/bin/deploy.sh backend ${KEY} ${GITHUB_SHA}" \
             'def run($args): ("python3 - " + $args + " <<\"PYTHON\"\n" + $script + "\nPYTHON");
-             {commands: ["set -e", run(""), $deploy, run("verify")]}' > "$RUNNER_TEMP/mcp-deploy.json"
+             {commands: ["set -e", run($ENV.LEGACY_VERIFIER // ""), $deploy, run("verify")]}' > "$RUNNER_TEMP/mcp-deploy.json"
           CMD_ID=$(aws ssm send-command \
             --document-name AWS-RunShellScript \
             --targets "Key=tag:Name,Values=near-linear" \
