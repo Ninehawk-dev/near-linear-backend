@@ -1,0 +1,90 @@
+name: Server config (backend)
+
+# Changes the server's runtime configuration over SSM, without SSH. Dispatch it on `deployment`.
+#   inspect: prints the nginx config and the NAMES (never values) of the keys in the backend .env.
+#   apply:   upserts the optional settings below into the backend .env, then restarts the backend.
+# Values come from repository secrets, so nothing secret is typed into a terminal or a workflow input.
+# They travel to the server through a private, encrypted S3 object that is overwritten as soon as
+# the server has read it, not through the SSM command (SSM keeps command parameters in its history).
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: inspect (read-only) or apply
+        type: choice
+        options: [inspect, apply]
+        default: inspect
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-backend   # shares the deploy lock: never restart while a deploy runs
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ROLE_ARN: arn:aws:iam::944296703232:role/nl-github-deploy
+  ARTIFACT_BUCKET: nl-deploy-artifacts-cd0c73783598
+
+jobs:
+  config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Stage settings
+        if: inputs.action == 'apply'
+        env:
+          SETTINGS: |
+            SMTP_HOST=${{ secrets.SMTP_HOST }}
+            SMTP_PORT=${{ secrets.SMTP_PORT }}
+            SMTP_USER=${{ secrets.SMTP_USER }}
+            SMTP_PASS=${{ secrets.SMTP_PASS }}
+            SMTP_FROM=${{ secrets.SMTP_FROM }}
+            FIREBASE_PROJECT_ID=${{ secrets.FIREBASE_PROJECT_ID }}
+            FIREBASE_CLIENT_EMAIL=${{ secrets.FIREBASE_CLIENT_EMAIL }}
+            FIREBASE_PRIVATE_KEY=${{ secrets.FIREBASE_PRIVATE_KEY }}
+            AI_GATEWAY_API_KEY=${{ secrets.AI_GATEWAY_API_KEY }}
+        run: |
+          # Only settings that actually have a value are sent; an empty secret never blanks a setting.
+          printf '%s\n' "$SETTINGS" | grep -E '^[A-Z0-9_]+=.+' > "$RUNNER_TEMP/settings.env" || true
+          echo "settings staged: $(cut -d= -f1 "$RUNNER_TEMP/settings.env" | paste -sd, -)"
+          aws s3 cp "$RUNNER_TEMP/settings.env" "s3://${ARTIFACT_BUCKET}/config/${GITHUB_RUN_ID}.env" --sse AES256 --only-show-errors
+
+      - name: Run on the server (SSM)
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          jq -n --rawfile script scripts/server-config.sh \
+            --arg run "ACTION=$ACTION RUN_ID=$GITHUB_RUN_ID BUCKET=$ARTIFACT_BUCKET bash -s" \
+            '{commands: ["set -e", ($run + " <<\"SCRIPT\"\n" + $script + "\nSCRIPT")]}' > "$RUNNER_TEMP/cmd.json"
+          CMD_ID=$(aws ssm send-command \
+            --document-name AWS-RunShellScript \
+            --targets "Key=tag:Name,Values=near-linear" \
+            --parameters "file://$RUNNER_TEMP/cmd.json" \
+            --timeout-seconds 300 \
+            --query Command.CommandId --output text)
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm list-command-invocations --command-id "$CMD_ID" --query 'CommandInvocations[0].Status' --output text)
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break;; esac
+            sleep 5
+          done
+          INSTANCE=$(aws ssm list-command-invocations --command-id "$CMD_ID" --query 'CommandInvocations[0].InstanceId' --output text)
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text || true
+          echo "Final status: $STATUS"
+          [ "$STATUS" = "Success" ]
+
+      - name: Wipe the staged settings
+        if: always() && inputs.action == 'apply'
+        run: |
+          : > "$RUNNER_TEMP/empty"
+          aws s3 cp "$RUNNER_TEMP/empty" "s3://${ARTIFACT_BUCKET}/config/${GITHUB_RUN_ID}.env" --sse AES256 --only-show-errors || true
