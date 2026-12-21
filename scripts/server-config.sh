@@ -31,6 +31,40 @@ grep -q '^UPLOADS_MAX_FILE_MB=' "$ENV_FILE" || upsert UPLOADS_MAX_FILE_MB 50
 # Generated here, once, and never shown anywhere: it encrypts project secrets at rest.
 grep -q '^SECRETS_ENCRYPTION_KEY=' "$ENV_FILE" || upsert SECRETS_ENCRYPTION_KEY "$(head -c 48 /dev/urandom | base64 | tr -d '\n=+/' | head -c 48)"
 
+# nginx: uploads can be larger than the 10 MB default, and are streamed straight to the backend.
+# Idempotent (marker comment), validated with `nginx -t` before reload, and restored if invalid.
+SNIPPET=/etc/nginx/snippets/near-linear-proxy.conf
+if ! grep -q 'near-linear:uploads' "$SNIPPET"; then
+  cp "$SNIPPET" "$SNIPPET.bak"
+  python3 - "$SNIPPET" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+block = """# near-linear:uploads
+location ~ ^/api/projects/[^/]+/files(/|$) {
+    client_max_body_size 60m;
+    rewrite ^/api/projects/(.*)$ /projects/$1 break;
+    proxy_pass http://127.0.0.1:4000;
+    proxy_request_buffering off;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+}
+location ^~ /api/uploads {
+    client_max_body_size 60m;
+    rewrite ^/api/uploads(.*)$ /uploads$1 break;
+    proxy_pass http://127.0.0.1:4000;
+    proxy_request_buffering off;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+}
+"""
+marker = "location / {"
+i = text.rindex(marker)
+open(path, "w").write(text[:i] + block + text[i:])
+PY
+  if nginx -t 2>/dev/null; then systemctl reload nginx; echo "nginx: upload routes added"; else cp "$SNIPPET.bak" "$SNIPPET"; nginx -t; echo "nginx config invalid; restored" >&2; exit 1; fi
+fi
+
 # Settings from repository secrets, staged in S3 by the workflow.
 STAGED=$(mktemp)
 aws s3 cp "s3://${BUCKET}/config/${RUN_ID}.env" "$STAGED" --only-show-errors
